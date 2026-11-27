@@ -16,6 +16,13 @@ const REMOTE = window.IGCSE_REMOTE || null;
 const TKEY = "igcse.token", CACHE = "igcse-assets-v2"; // v2: images were squeezed for the videos (2026-11); drop the old copies
 if (window.caches) caches.delete("igcse-assets-v1").catch(() => {});
 const getToken = () => { try { return localStorage.getItem(TKEY) || ""; } catch { return ""; } };
+// Sign-in mode (REMOTE.kind === "supabase", the public viewer): invited Google accounts only (the IGCSE list, shared
+// Supabase project with the IB app); files come from the private bucket "igcse-content". Same design as the IB viewer.
+const SBMODE = !!(REMOTE && REMOTE.kind === "supabase");
+const SB = SBMODE && window.supabase ? window.supabase.createClient(REMOTE.url, REMOTE.key, { auth: { flowType: "pkce" } }) : null;
+const me = { email: "", name: "", teacher: false, id: "" };
+let sbSession = null;
+const connected = () => SBMODE ? !!sbSession : !!getToken();
 class AssetError extends Error {}
 function apiUrl(rel) {
   return `${REMOTE.apiBase}/repos/${REMOTE.owner}/${REMOTE.repo}/contents/${(REMOTE.base || "") + rel}?ref=${encodeURIComponent(REMOTE.ref)}`;
@@ -27,11 +34,22 @@ function explain(status, res) {
   if (status === 404) return "File not found in the repository. Check the branch/path in data/config.js, and that the token can see the private repo.";
   return `GitHub returned HTTP ${status}.`;
 }
-async function loadAsset(rel, fresh) { // -> Blob; fresh: always ask GitHub (video scripts change), no cache
-  const cache = fresh ? null : await caches.open(CACHE).catch(() => null);
-  const key = apiUrl(rel).replace(/^https:\/\/[^/]+/, "https://cache.local");
+async function loadAsset(rel, fresh) { // -> Blob; fresh: always ask again (video scripts change), no cache
+  const cache = fresh || typeof caches === "undefined" ? null : await caches.open(CACHE).catch(() => null);
+  const key = SBMODE ? "https://cache.local/sb/" + rel : apiUrl(rel).replace(/^https:\/\/[^/]+/, "https://cache.local");
   const hit = cache && await cache.match(key);
   if (hit) return hit.blob();
+  if (SBMODE) {
+    if (!SB) throw new AssetError("The sign-in library did not load. Check your connection and reload the page.");
+    let r;
+    try { r = await SB.storage.from(REMOTE.bucket).download(rel); } catch { throw new AssetError("Network error while loading the file."); }
+    if (r.error || !r.data) {
+      const st = r.error && (r.error.statusCode || r.error.status);
+      throw new AssetError(String(st) === "400" || String(st) === "404" ? "This file is not available for your account." : "Couldn't load the file. Sign in again or retry.");
+    }
+    if (cache) cache.put(key, new Response(r.data.slice(), { headers: { "content-type": r.data.type || "application/octet-stream" } })).catch(() => {});
+    return r.data;
+  }
   const token = getToken();
   if (!token) throw new AssetError("Not connected: add a GitHub token first.");
   let res;
@@ -58,9 +76,49 @@ function setImage(img, rel) {
     img.alt = "Couldn't load: " + e.message; img.title = "Click to retry"; img.onclick = () => { img.onclick = null; setImage(img, rel); };
   });
 }
-function prefetch(rels) { if (REMOTE && getToken()) rels.filter(Boolean).forEach((r) => loadAsset(r).catch(() => {})); }
+function prefetch(rels) { if (REMOTE && connected()) rels.filter(Boolean).forEach((r) => loadAsset(r).catch(() => {})); }
 
+// Sign-in card (Supabase mode). A Google account on no list is refused when it signs up (Auth hook) and comes back
+// here with an error; an account that exists (e.g. an IB student) but is not on the IGCSE list is caught by is_igcse_member.
+function urlAuthError() {
+  const qs = new URLSearchParams(location.search), hs = new URLSearchParams(location.hash.slice(1));
+  const d = qs.get("error_description") || hs.get("error_description") || qs.get("error") || hs.get("error");
+  if (d) history.replaceState(null, "", location.pathname);
+  return d ? d.replace(/\+/g, " ") : "";
+}
+async function signOut() {
+  if (typeof caches !== "undefined") await caches.delete(CACHE).catch(() => {});
+  if (SB) await SB.auth.signOut().catch(() => {});
+  location.replace(location.pathname);
+}
+async function signInCard() {
+  const card = $("connect"), msg = $("c-msg");
+  $("c-github").hidden = true; $("c-signin").hidden = false;
+  if (!SB) { card.hidden = false; msg.textContent = "The sign-in library did not load. Check your connection and reload the page."; return new Promise(() => {}); }
+  const err = urlAuthError();
+  const { data } = await SB.auth.getSession().catch(() => ({ data: {} }));
+  sbSession = data && data.session;
+  if (sbSession) {
+    const [mem, tea] = await Promise.all(["is_igcse_member", "is_teacher"].map((f) => SB.rpc(f).then((r) => r.data, () => null)));
+    const u = sbSession.user || {}, md = u.user_metadata || {};
+    me.email = u.email || ""; me.name = md.full_name || md.name || ""; me.teacher = !!tea; me.id = u.id;
+    if (mem) { SB.from("profiles").update({ last_seen: new Date().toISOString() }).eq("user_id", u.id).then(() => {}, () => {}); return; }
+    card.hidden = false; $("c-google").hidden = true; $("c-out").hidden = false;
+    msg.textContent = `${me.email} is not on the list for this app. Ask your teacher to add it, or sign out and use another Google account.`;
+    $("c-out").onclick = signOut;
+    return new Promise(() => {});
+  }
+  card.hidden = false;
+  if (err) msg.textContent = /not invited|signups? not allowed|signup/i.test(err) ? "This Google account is not invited. Ask your teacher to add it, then sign in again." : "Sign-in failed: " + err;
+  $("c-google").onclick = async () => {
+    msg.textContent = "Opening Google…";
+    const { error } = await SB.auth.signInWithOAuth({ provider: "google", options: { redirectTo: location.origin + location.pathname } });
+    if (error) msg.textContent = "Sign-in failed: " + error.message;
+  };
+  return new Promise(() => {}); // the page reloads after Google
+}
 async function connectCard() { // returns when connected (local mode: immediately)
+  if (SBMODE) return signInCard();
   if (!REMOTE || getToken()) return;
   const card = $("connect"); card.hidden = false;
   await new Promise((done) => {
@@ -154,7 +212,7 @@ document.addEventListener("pointerdown", (e) => { // tap outside the open list b
 for (const ev of ["scroll", "resize"]) window.addEventListener(ev, () => document.querySelectorAll(".split.list-open").forEach(placePanel), { passive: true });
 
 // ---------------- practice: filters ----------------
-const FILTER_IDS = ["f-course", "f-topic", "f-subtopic", "f-paper", "f-diff", "f-year", "f-month", "f-var"];
+const FILTER_IDS = ["f-course", "f-topic", "f-subtopic", "f-paper", "f-video", "f-diff", "f-year", "f-month", "f-status", "f-var"];
 
 // Topic and subtopic lists follow the course. With no course chosen, Mathematics (Extended names, which include
 // everything Core has) and Additional Maths are listed as two groups.
@@ -181,21 +239,21 @@ function refreshSubtopics() {
 
 // The controls only edit a draft. The list is built from `applied`, which changes only when "Show questions" is pressed,
 // so the list on screen always matches the filters it says it was built from.
-const EMPTY_F = { course: "", paper: "", topic: "", sub: "", diff: 0, year: "", month: "", variant: "", qnum: "", marked: false };
+const EMPTY_F = { course: "", paper: "", topic: "", sub: "", diff: 0, year: "", month: "", variant: "", qnum: "", marked: false, status: "", video: "" };
 let applied = null, appliedText = "";  // null until the first "Show questions"
 const readDraft = () => ({
   course: $("f-course").value, paper: $("f-paper").value,
   topic: $("f-topic").value, sub: $("f-subtopic").value, diff: +$("f-diff").value,
   year: $("f-year").value, month: $("f-month").value, variant: $("f-var").value, qnum: $("f-qnum").value,
-  marked: $("f-marked").checked,
+  marked: $("f-marked").checked, status: $("f-status").value, video: $("f-video").value,
 });
 const matcher = (f) => (q) =>
   (!f.course || q.course === f.course) && (!f.paper || String(q.paper) === f.paper) &&
   (!f.year || String(q.year) === f.year) && (!f.month || q.month === f.month) &&
   (!f.variant || String(q.variant) === f.variant) && (!f.qnum || String(q.q) === f.qnum) &&
   (!f.topic || (q.topic && qKey(q, q.topic) === f.topic)) && (!f.sub || (q.subtopic && qKey(q, q.subtopic) === f.sub)) &&
-  (!f.diff || tier(q.difficulty) === f.diff) && (!f.marked || isMarked(q));
-const filtered = () => (applied ? questions.filter(matcher(applied)) : []);
+  (!f.diff || tier(q.difficulty) === f.diff) && (!f.marked || isMarked(q)) && (!f.status || statusIs(q, f.status)) && (!f.video || vHas(q));
+const filtered = () => (sess ? sess.ids.map((id) => QBYID.get(id)).filter(Boolean) : applied ? questions.filter(matcher(applied)) : []);
 function draftText() {
   const parts = FILTER_IDS.filter((id) => $(id).value).map((id) => $(id).selectedOptions[0].text);
   if ($("f-qnum").value) parts.push("Q" + $("f-qnum").value);
@@ -217,6 +275,7 @@ function clearViewer() {
   setImage($("q-img"), null); setImage($("ms-img"), null); showMs(false); updateMarkUI();
 }
 function applyFilters({ first = false } = {}) {
+  if (sess) { sess = null; $("practice").classList.remove("in-set"); $("sessbar").hidden = true; }
   applied = readDraft(); appliedText = draftText();
   clearViewer();  // the previous question belongs to the previous filters
   renderList(true);
@@ -245,7 +304,7 @@ function renderList(reset) {
   setPosition($("pos-bar"), $("list-label"), idx, n, applied ? `List (${n})` : "List");
   const rows = shown.slice(0, listLimit).map((q, i) =>
     `<li data-i="${i}" class="${current && current.id === q.id ? "sel" : ""}"><span class="r">${isMarked(q) ? '<span class="flag">⚑</span>' : ""}${q.marks}m</span>` +
-    `${label(q)}<br><small>${q.subtopic ? esc(q.title || q.subtopic_name) : NOT_SORTED}${q.difficulty ? " · " + TIER_NAMES[tier(q.difficulty)] : ""}</small></li>`);
+    `${rdot(q)}${label(q)}<br><small>${q.subtopic ? esc(q.title || q.subtopic_name) : NOT_SORTED}${q.difficulty ? " · " + TIER_NAMES[tier(q.difficulty)] : ""}</small></li>`);
   if (n > listLimit) rows.push(`<li class="more" data-more>Show ${Math.min(PAGE, n - listLimit)} more (${n - listLimit} left)</li>`);
   $("list").innerHTML = rows.join("") || `<li class="muted">${applied ? "No questions match these filters." : "Choose filters above, then press “Show”."}</li>`;
   if (!current) $("empty").textContent = !applied ? "Choose filters above, then press “Show” to get a list of questions." : n ? `${n} question${n === 1 ? "" : "s"} found — pick one from the list.` : "No questions match these filters — loosen a filter and press “Show” again.";
@@ -255,40 +314,47 @@ function renderList(reset) {
 
 function openQuestion(q) {
   current = q;
+  $("sess-done").hidden = true;
   $("empty").hidden = true; $("question").hidden = false;
   setImage($("q-img"), q.img); setImage($("ms-img"), q.ms_img); setupVideo(q); showMs(false);
   const nx = shown[shown.findIndex((x) => x.id === q.id) + 1]; if (nx) prefetch([nx.img]);
   $("meta").innerHTML = `<b>${label(q)}</b> <span>${q.marks} mark${q.marks === 1 ? "" : "s"}</span>` +
     (q.topic_name ? ` <span>${esc(q.topic_name)} › ${esc(q.subtopic_name)}</span> ${tierPill(q)}` : ` <span>${NOT_SORTED}</span>`) +
-    (q.edited ? ' <span class="badge edited">edited</span>' : "");
+    (q.edited ? ' <span class="badge edited">edited</span>' : "") + (SBMODE ? lastResult(q) : "");
+  setupRate(q);
   $("now").innerHTML = `<b>${label(q)}</b> · ${esc(q.subtopic_name || NOT_SORTED)}${q.difficulty ? " · " + TIER_NAMES[tier(q.difficulty)] : ""}`;
   updateMarkUI();
-  renderList();
+  renderList(); renderSess();
   $("viewer").scrollTop = 0;
   showViewer($("p-body"));
 }
 function step(d) {
   if (!shown.length) return;
   const i = shown.findIndex((q) => current && q.id === current.id);
+  if (sess && d > 0 && i === shown.length - 1) { finishSet(); return; }
   openQuestion(shown[i < 0 ? (d > 0 ? 0 : shown.length - 1) : (i + d + shown.length) % shown.length]);
 }
 
-// The mark scheme sits next to the question (below it on a phone) and stays covered until asked for.
+// The mark scheme sits next to the question (below it on a phone). Mark scheme and Video are tabs: one open at a time;
+// while both are closed a short "try the question first" box shows.
+function closeOthers(keep) {
+  if (keep !== "ms" && !$("ms-img").hidden) showMs(false);
+  if (keep !== "vid" && !$("vid-panel").hidden) toggleVideo();
+}
 function showMs(on) {
   const none = !current || !current.ms_img;
-  $("ms-img").hidden = !on || none; $("ms-cover").hidden = on && !none;
-  $("ms-cover").innerHTML = none ? esc((current && current.ms_note) || "No mark scheme for this question.") : 'Try the question first, then press <b>Show mark scheme</b>.';
-  $("ms-note").textContent = on && !none && current.ms_note ? current.ms_note : ""; $("ms-note").hidden = !$("ms-note").textContent;
-  $("toggle-ms").textContent = on ? "Hide" : "Show mark scheme";
-  $("toggle-ms").classList.toggle("primary", !on);
+  if (on) closeOthers("ms");
+  $("ms-img").hidden = !on || none;
+  $("ms-note").textContent = on && current && current.ms_note ? current.ms_note : ""; $("ms-note").hidden = !$("ms-note").textContent;
+  $("toggle-ms").classList.toggle("on", !!on);
   updateCover();
 }
-
-// The "try the question first" box hides while the mark scheme or the video is open.
 function updateCover() {
-  const none = !current || !current.ms_img;
+  const none = !current || !current.ms_img, msOpen = !$("toggle-ms") || $("toggle-ms").classList.contains("on");
+  $("ms-cover").innerHTML = none && msOpen ? esc((current && current.ms_note) || "No mark scheme for this question.") : "Try the question first, then open the <b>Mark scheme</b>.";
   $("ms-cover").hidden = !$("vid-panel").hidden || (!$("ms-img").hidden && !none);
 }
+
 // ---- video explanation (data/videos/<year>-<course>.js, loaded on demand; one script per question; the question image is highlighted, a board shows the maths) ----
 const VLKEY = "igcse.video";
 const vPref = () => { try { return JSON.parse(localStorage.getItem(VLKEY)) || {}; } catch { return {}; } };
@@ -347,14 +413,14 @@ function vRemoteScript(rel) {
   }));
 }
 function vLoadIndex() {
-  if (!REMOTE || window.IGCSE_VIDEO_IDS || !getToken()) return;
+  if (!REMOTE || window.IGCSE_VIDEO_IDS || !connected()) return;
   vRemoteScript("data/videos/index.js").then(() => { if (vCurQ && !vScript) $("toggle-vid").hidden = !vHas(vCurQ); }).catch(() => {});
 }
 let vCurQ = null;
 function setupVideo(q) {
   vCurQ = q; vStop(); vScript = vOf(q); vBuild();
-  const btn = $("toggle-vid"); btn.hidden = !vHas(q); btn.disabled = false; btn.textContent = "Watch video"; btn.classList.add("primary");
-  $("vid-panel").hidden = true; $("panes").classList.remove("vid-on"); vClearHl(); vInkClear(); updateCover();
+  const btn = $("toggle-vid"); btn.hidden = !vHas(q); btn.disabled = false; btn.textContent = "Video"; btn.classList.remove("on");
+  $("vid-panel").hidden = true; $("panes").classList.remove("vid-on"); document.body.classList.remove("vid-open"); vClearHl(); vInkClear(); updateCover();
 }
 function toggleVideo() {
   if (!vScript) {
@@ -365,14 +431,15 @@ function toggleVideo() {
       if (vCurQ !== q) return; // another question was opened meanwhile
       btn.disabled = false; vScript = vOf(q);
       if (!ok || !vScript) { btn.textContent = "Video could not be loaded"; return; }
-      vBuild(); btn.textContent = "Watch video"; toggleVideo();
+      vBuild(); btn.textContent = "Video"; toggleVideo();
     });
     return;
   }
   const show = $("vid-panel").hidden;
+  if (show) closeOthers("vid");
   $("vid-panel").hidden = !show;
-  $("toggle-vid").textContent = show ? "Hide video" : "Watch video";
-  $("toggle-vid").classList.toggle("primary", !show);
+  $("toggle-vid").classList.toggle("on", show);
+  document.body.classList.toggle("vid-open", show); // phones: the bottom bar steps aside while the video plays
   $("panes").classList.toggle("vid-on", show); if (!show) $("qscroll").scrollTop = 0; else vFitQ(true); // the question stays on screen next to (phone: above) the board
   updateCover();
   if (show) { vPos = { s: 0, i: 0 }; vRender(0, 0); vSetPlay(false); vSceneLabel(); } else { vStop(); vClearHl(); vInkClear(); }
@@ -763,6 +830,115 @@ function initVideoUI() {
 }
 
 
+// ---- study record (sign-in mode): self-rating, review dates, review-later marks; one row per question in igcse_question_state ----
+let qstate = {};  // qid -> { rating, cause, note, later, stage, due }
+const RATING_NAMES = { got: "Got it", partly: "Partly", missed: "Missed" };
+const CAUSE_NAMES = { concept: "Didn't know the method", careless: "Careless slip", misread: "Misread the question", time: "Ran out of time", calculator: "Calculator" };
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; // the device's own date
+const today = () => ymd(new Date());
+const addDays = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return ymd(d); };
+const isDue = (st) => !!(st && st.rating && st.due && st.due <= today());
+function statusIs(q, s) {
+  const st = qstate[q.id];
+  if (s === "new") return !st || !st.rating;
+  if (s === "due") return isDue(st);
+  return !!(st && st.rating === s);
+}
+// Weak-topic marks: per subtopic, how many questions were rated and how many are Missed/Partly now.
+function tally(qs, st = qstate) {
+  const r = { tried: 0, missed: 0, partly: 0 };
+  for (const q of qs) { const x = st[q.id]; if (x && x.rating) { r.tried++; if (x.rating === "missed") r.missed++; else if (x.rating === "partly") r.partly++; } }
+  r.score = r.tried ? (r.missed + r.partly / 2) / r.tried : 0;
+  return r;
+}
+const isWeak = (r) => r.tried >= 2 && r.score >= 0.4;
+function progLine(sq) {
+  if (!SBMODE) return "";
+  const r = tally(sq); if (!r.tried) return "";
+  const bad = r.missed + r.partly, cls = isWeak(r) ? "weak" : bad === 0 && r.tried >= 3 ? "good" : "";
+  return `<small class="prog ${cls}">${r.tried} tried${r.missed ? ` · ${r.missed} missed` : ""}${r.partly ? ` · ${r.partly} partly` : ""}</small>`;
+}
+function weakest(pool) { // the weakest subtopic of the course on screen, or null
+  let best = null;
+  for (const t of topics[bScope]) for (const s of t.subtopics) {
+    const r = tally(pool.filter((q) => q.topic === t.id && q.subtopic === s.id));
+    if (isWeak(r) && (!best || r.score > best.r.score || (r.score === best.r.score && r.tried > best.r.tried))) best = { t: t.id, s, r };
+  }
+  return best;
+}
+const rdot = (q) => { const st = qstate[q.id]; return st && st.rating ? `<span class="rdot ${st.rating}" title="${RATING_NAMES[st.rating]}"></span>` : ""; };
+// Spaced review: Missed -> again tomorrow; Partly -> in 3 days; Got it -> 7, 21, 60 days as it keeps being right.
+function schedule(prev, r) {
+  if (r === "missed") return { stage: 0, due: addDays(1) };
+  if (r === "partly") return { stage: 0, due: addDays(3) };
+  const stage = prev && prev.rating ? Math.min((prev.stage || 0) + 1, 3) : 2;
+  return { stage, due: addDays([3, 7, 21, 60][stage]) };
+}
+async function loadState() {
+  if (!SB || !me.id) return;
+  const r = await SB.from("igcse_question_state").select("qid,rating,cause,note,later,stage,due,updated_at");
+  if (r.error) return;
+  qstate = {}; for (const x of r.data || []) qstate[x.qid] = x;
+  // review-later marks: the server is the record; marks made in this browser before sign-in mode are sent up once
+  const up = Object.keys(flags).filter((id) => !(qstate[id] && qstate[id].later));
+  for (const id of up) saveState(id, { later: true });
+  for (const [id, x] of Object.entries(qstate)) if (x.later && !flags[id]) flags[id] = Date.now();
+  for (const id of Object.keys(flags)) if (qstate[id] && qstate[id].later === false && !up.includes(id)) delete flags[id];
+  lsSet(FKEY, flags);
+}
+async function saveState(qid, patch) {
+  const row = { ...(qstate[qid] || {}), ...patch, qid };
+  qstate[qid] = row;
+  if (!SB || !me.id) return { error: null };
+  return SB.from("igcse_question_state").upsert({ user_id: me.id, qid, rating: row.rating || null, cause: row.cause || null, note: row.note || null,
+    later: !!row.later, stage: row.stage || 0, due: row.due || null, updated_at: new Date().toISOString() }, { onConflict: "user_id,qid" });
+}
+function rateText(st) {
+  if (!st || !st.rating) return "";
+  const d = st.due ? new Date(st.due + "T00:00:00") : null;
+  if (isDue(st)) return `${RATING_NAMES[st.rating]} · review due now`;
+  return `${RATING_NAMES[st.rating]} · next review ${d ? d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "—"}`;
+}
+function lastResult(q) { // "Missed on Nov 21 · Careless slip" above the question, so the same slip is remembered
+  const st = qstate[q.id]; if (!st || !st.rating) return "";
+  const d = st.updated_at ? new Date(st.updated_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
+  return `<span class="last ${st.rating}">${RATING_NAMES[st.rating]}${d ? " on " + d : ""}${st.cause ? " · " + esc(CAUSE_NAMES[st.cause] || st.cause) : ""}${st.note ? " · “" + esc(st.note) + "”" : ""}</span>`;
+}
+function setupRate(q, open) {
+  const show = SBMODE && !!me.id; $("rate").hidden = !show; $("rate-more").hidden = true;
+  $("dock-keys").textContent = show ? "Keys: 1 2 3 rate · S mark scheme · V video" : "Keys: S mark scheme · V video · ← →";
+  if (!show) return;
+  const st = qstate[q.id] || {};
+  $("rate").querySelectorAll("button[data-r]").forEach((b) => b.classList.toggle("on", b.dataset.r === st.rating));
+  $("rate-more").querySelectorAll("button[data-c]").forEach((b) => b.classList.toggle("on", b.dataset.c === st.cause));
+  // the reasons open right after "Missed"/"Partly" is pressed (setupRate(q, true)), not every time the question is opened
+  $("rate-more").hidden = !(open && (st.rating === "missed" || st.rating === "partly"));
+  $("rate-note").value = st.note || "";
+  $("rate-state").textContent = rateText(st);
+}
+function initRateUI() {
+  if (!SBMODE) return;
+  $("f-status-wrap").hidden = false;
+  $("dock").addEventListener("click", async (e) => {
+    if (!current) return;
+    const q = current, rb = e.target.closest("button[data-r]"), cb = e.target.closest("button[data-c]");
+    if (rb) {
+      const r = rb.dataset.r, prev = qstate[q.id] || {};
+      const res = await saveState(q.id, { rating: r, ...schedule(prev, r), cause: r === "got" ? null : prev.cause, updated_at: new Date().toISOString() });
+      if (!res.error) SB.from("igcse_attempts").insert({ user_id: me.id, qid: q.id, rating: r }).then(() => {}, () => {});
+      if (sess && sess.ids.includes(q.id)) { sess.rated[q.id] = r; renderSess(); }
+      if (current === q) { setupRate(q, true); if (res.error) $("rate-state").textContent = "Couldn't save: " + res.error.message; }
+      renderList(); return;
+    }
+    if (cb) {
+      const st = qstate[q.id] || {}, c = st.cause === cb.dataset.c ? null : cb.dataset.c;
+      await saveState(q.id, { cause: c });
+      if (current === q) setupRate(q, true);
+    }
+  });
+  $("rate-note").addEventListener("change", () => { if (current) saveState(current.id, { note: $("rate-note").value.trim() }); });
+}
+
 // ---- review-later marks ----
 function updateMarkUI() {
   const on = !!(current && isMarked(current));
@@ -775,6 +951,7 @@ function toggleMark() {
   if (!current) return;
   if (flags[current.id]) delete flags[current.id]; else flags[current.id] = Date.now();
   lsSet(FKEY, flags); updateMarkUI(); renderList();
+  if (SBMODE) saveState(current.id, { later: !!flags[current.id] });
 }
 
 // ---------------- tag editor ----------------
@@ -878,7 +1055,9 @@ function setupReview() {
 
 // ---------------- settings sheet ----------------
 function openSettings() {
-  $("review-stats").textContent = `${questions.filter((q) => q.edited).length} tag edits by you · ${Object.keys(flags).length} questions marked ⚑`;
+  $("review-stats").textContent = (canEditTags() ? `${questions.filter((q) => q.edited).length} tag edits by you · ` : "") + `${Object.keys(flags).length} questions marked ⚑`;
+  $("tag-sec").hidden = !canEditTags();
+  document.querySelectorAll(".tag-only").forEach((e) => { e.hidden = !canEditTags(); });
   const inPractice = !!(!$("practice").hidden && current);
   $("edit-tags").hidden = $("set-q-label").hidden = !inPractice;
   if (inPractice) $("set-q-label").textContent = `Open question: ${label(current)} — ` + (current.topic_name ? `${current.topic_name} › ${current.subtopic_name}` : NOT_SORTED);
@@ -915,23 +1094,174 @@ function setupSettings() {
   };
   if (window.IGCSE_VERSION) { $("version").textContent = "Version: " + window.IGCSE_VERSION; $("version").hidden = false; }
   $("conn-box").hidden = !REMOTE;
+  if (SBMODE) {
+    $("conn-who").hidden = false;
+    $("conn-who").textContent = `Signed in as ${me.name ? me.name + " (" + me.email + ")" : me.email}${me.teacher ? " · teacher" : ""}`;
+    $("disconnect").textContent = "Sign out"; $("disconnect").onclick = signOut;
+  } else
   $("disconnect").onclick = () => { try { localStorage.removeItem(TKEY); } catch {} location.reload(); };
   $("clear-cache").onclick = () => caches.delete(CACHE).then(() => alert("Cached images cleared."));
 }
 
-const VIEWS = ["browse", "practice", "review"];
+const VIEWS = ["browse", "sub", "practice", "review", "teacher"];
+const canEditTags = () => !SBMODE || me.teacher; // sign-in mode: the Tag editor is for teachers only
 function showView(v) {
-  if (!VIEWS.includes(v)) v = "browse";
-  document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("active", x.dataset.view === v));
+  if (!VIEWS.includes(v) || (v === "review" && !canEditTags()) || (v === "teacher" && !me.teacher) || (v === "sub" && !subCur)) v = "browse";
+  document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("active", x.dataset.view === (v === "sub" ? "browse" : v)));
+  document.body.dataset.view = v;
   for (const id of VIEWS) $(id).hidden = id !== v;
   $("nav-review").hidden = v !== "review";  // the Tag editor tab only shows while you are in it
   try { localStorage.setItem("igcse.view", v); } catch {}
   if (v === "review") { renderReviewList(); if (!current_r && isNarrow()) openList($("review"), true); }
   if (v === "browse") renderBrowse();
+  if (v === "teacher") renderTeacher();
   window.scrollTo(0, 0);
 }
 
-// ---------------- browse tab: topic index with counts ----------------
+// ---------------- teacher screen (sign-in mode): students on the IGCSE list ----------------
+const fmtDay = (iso) => iso ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "—";
+function tMsg(text, kind) { const m = $("t-msg"); m.textContent = text || ""; m.className = "t-msg" + (kind ? " " + kind : ""); }
+async function renderTeacher() {
+  if (!SB || !me.teacher) return;
+  const week = new Date(Date.now() - 7 * 864e5).toISOString();
+  const [mem, prof, qs, at] = await Promise.all([
+    SB.from("igcse_members").select("email,name,active,added_at").order("added_at", { ascending: true }),
+    SB.from("profiles").select("user_id,email,name,created_at,last_seen"),
+    SB.from("igcse_question_state").select("user_id,rating"),
+    SB.from("igcse_attempts").select("user_id,at").gte("at", week),
+  ]);
+  const num = {}; const bump = (u, k) => { (num[u] = num[u] || { tried: 0, missed: 0, week: 0 })[k]++; };
+  for (const x of qs.data || []) if (x.rating) { bump(x.user_id, "tried"); if (x.rating === "missed") bump(x.user_id, "missed"); }
+  for (const x of at.data || []) bump(x.user_id, "week");
+  if (mem.error) { tMsg("Couldn't load the student list: " + mem.error.message, "err"); return; }
+  const byEmail = new Map((prof.data || []).map((p) => [p.email, p]));
+  const rows = mem.data || [];
+  $("t-empty").hidden = rows.length > 0;
+  $("t-rows").innerHTML = rows.map((m) => {
+    const p = byEmail.get(m.email) || {}, name = m.name || p.name || "";
+    return `<tr data-email="${esc(m.email)}"><td class="who">${name ? `<b>${esc(name)}</b>` : ""}<span>${esc(m.email)}</span></td>` +
+      `<td><span class="t-st ${m.active ? "on" : "off"}">${m.active ? "Active" : "Paused"}</span></td>` +
+      ((n) => `<td class="num t-num" data-l="Tried">${n.tried}</td><td class="num t-num" data-l="Missed">${n.missed}</td><td class="num t-num" data-l="This week">${n.week}</td>`)(num[p.user_id] || { tried: 0, missed: 0, week: 0 }) +
+      `<td class="dt">${p.created_at ? "First sign-in " + fmtDay(p.created_at) : "Not signed in yet"}</td>` +
+      `<td class="dt">${p.last_seen ? "Last seen " + fmtDay(p.last_seen) : ""}</td>` +
+      `<td class="act"><button data-act="${m.active ? "pause" : "resume"}">${m.active ? "Pause" : "Resume"}</button><button data-act="remove">Remove</button></td></tr>`;
+  }).join("");
+}
+function setupTeacher() {
+  if (!SBMODE || !me.teacher) return;
+  $("nav-teacher").hidden = false;
+  $("t-add").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const email = $("t-email").value.trim().toLowerCase(), name = $("t-name").value.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { tMsg("That does not look like an email address.", "err"); return; }
+    const r = await SB.from("igcse_members").insert({ email, name: name || null });
+    if (r.error) { tMsg(/duplicate|already|23505/i.test(r.error.message + (r.error.code || "")) ? `${email} is already on the list.` : "Couldn't add: " + r.error.message, "err"); return; }
+    $("t-email").value = ""; $("t-name").value = "";
+    tMsg(`Added ${email}. They can sign in now with that Google account.`, "ok"); renderTeacher();
+  });
+  $("t-rows").addEventListener("click", async (e) => {
+    const who = e.target.closest("td.who"); if (who) { showStudent(who.closest("tr").dataset.email); return; }
+    const b = e.target.closest("button[data-act]"); if (!b) return;
+    const email = b.closest("tr").dataset.email, act = b.dataset.act;
+    if (act === "remove" && !confirm(`Remove ${email}? They will not be able to sign in. Their study record is kept.`)) return;
+    const q = SB.from("igcse_members");
+    const r = act === "remove" ? await q.delete().eq("email", email) : await q.update({ active: act === "resume" }).eq("email", email);
+    if (r.error) { tMsg("Couldn't change: " + r.error.message, "err"); return; }
+    tMsg(act === "remove" ? `Removed ${email}.` : act === "pause" ? `Paused ${email}: they can't sign in until you resume.` : `Resumed ${email}.`, "ok");
+    renderTeacher();
+  });
+}
+async function showStudent(email) {
+  document.querySelectorAll("#t-rows tr").forEach((r) => r.classList.toggle("sel", r.dataset.email === email));
+  const prof = await SB.from("profiles").select("user_id,email,name").eq("email", email);
+  const p = (prof.data || [])[0], box = $("t-detail"); box.hidden = false;
+  $("t-d-name").textContent = (p && p.name) ? `${p.name} (${email})` : email;
+  if (!p) { $("t-d-sum").textContent = "This student has not signed in yet."; $("t-d-subs").innerHTML = $("t-d-qs").innerHTML = $("t-d-causes").innerHTML = ""; box.scrollIntoView({ block: "start", behavior: "smooth" }); return; }
+  const r = await SB.from("igcse_question_state").select("qid,rating,cause,note,due").eq("user_id", p.user_id);
+  const st = {}; for (const x of r.data || []) st[x.qid] = x;
+  const rated = Object.values(st).filter((x) => x.rating && QBYID.has(x.qid));
+  const all = tally(rated.map((x) => QBYID.get(x.qid)), st);
+  $("t-d-sum").textContent = `${all.tried} questions rated · ${all.missed} missed · ${all.partly} partly · ${all.tried - all.missed - all.partly} got it`;
+  const subs = new Map(); // weakest subtopics first (course + subtopic number)
+  for (const x of rated) { const q = QBYID.get(x.qid), k = `${q.course}|${q.subtopic}`; if (!subs.has(k)) subs.set(k, { q, list: [] }); subs.get(k).list.push(q); }
+  const rows = [...subs.values()].map(({ q, list }) => ({ q, r: tally(list, st) })).sort((a, b) => b.r.score - a.r.score || b.r.tried - a.r.tried);
+  const subLabel = (q) => { const s = findSub(q.course, q.subtopic); return `${q.course} ${s ? s.num || s.id : q.subtopic} ${q.subtopic_name || ""}`; };
+  $("t-d-subs").innerHTML = rows.slice(0, 12).map(({ q, r }) => `<tr><td class="note" style="color:inherit">${esc(subLabel(q))}</td>` +
+    `<td class="t-num">${r.tried}</td><td class="t-num">${r.missed}</td><td class="t-num">${r.partly}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">No questions rated yet.</td></tr>`;
+  const cc = {}; for (const x of rated) if (x.rating !== "got" && x.cause) cc[x.cause] = (cc[x.cause] || 0) + 1;
+  const mx = Math.max(1, ...Object.values(cc));
+  $("t-d-causes").innerHTML = Object.keys(CAUSE_NAMES).filter((k) => cc[k]).map((k) => `<div class="bar"><span>${CAUSE_NAMES[k]}</span><i style="width:${100 * cc[k] / mx}%"></i><span>${cc[k]}</span></div>`).join("") || '<p class="muted">No reasons given yet.</p>';
+  const bad = rated.filter((x) => x.rating !== "got").sort((a, b) => (a.due || "").localeCompare(b.due || ""));
+  $("t-d-qs").innerHTML = bad.map((x) => { const q = QBYID.get(x.qid);
+    return `<tr><td>${label(q)}<br><span class="muted">${esc(q.subtopic_name || "")}</span></td><td><span class="rtag ${x.rating}">${RATING_NAMES[x.rating]}</span></td>` +
+      `<td>${x.cause ? esc(CAUSE_NAMES[x.cause] || x.cause) : ""}</td><td class="note">${esc(x.note || "")}</td><td>${x.due ? fmtDay(x.due + "T00:00:00") : ""}</td></tr>`; }).join("") || `<tr><td colspan="5" class="muted">Nothing to review.</td></tr>`;
+  box.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
+// ---------------- question sets (Start practice on a subtopic, Review today): progress bar, Exit, end summary ----------------
+let QBYID = new Map(), sess = null; // sess: a question set being worked through { name, ids, rated: {qid: rating} }
+const shuffle = (a) => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const coursePool = () => questions.filter((q) => q.course === bScope);
+function startSet(name, qs, at = 0) {
+  if (!qs.length) { alert("No questions for this set yet."); return; }
+  sess = { name, ids: qs.map((q) => q.id), rated: {} };
+  applied = { ...EMPTY_F }; appliedText = name;
+  $("practice").classList.add("in-set"); $("sessbar").hidden = false; $("sess-name").textContent = name;
+  showView("practice"); renderList(true);
+  if (!isNarrow()) $("p-body").classList.add("collapsed");
+  openQuestion(qs[Math.min(at, qs.length - 1)]);
+}
+function exitSet() { sess = null; $("practice").classList.remove("in-set"); $("sessbar").hidden = true; $("sess-done").hidden = true; clearAll(); }
+function renderSess() {
+  if (!sess) return;
+  const i = sess.ids.indexOf(current && current.id);
+  $("sess-name").textContent = `${sess.name} · ${i >= 0 ? i + 1 : "–"} of ${sess.ids.length}`;
+  $("sess-prog").innerHTML = sess.ids.map((id) => `<i class="${sess.rated[id] || (current && current.id === id ? "cur" : "")}"></i>`).join("");
+}
+function finishSet() {
+  const r = Object.values(sess.rated), n = (k) => r.filter((x) => x === k).length;
+  clearViewer(); $("empty").hidden = true; $("sess-done").hidden = false;
+  $("sess-sum").textContent = `${sess.ids.length} questions` + (SBMODE ? ` · ${n("got")} got it · ${n("partly")} partly · ${n("missed")} missed` + (r.length < sess.ids.length ? ` · ${sess.ids.length - r.length} not rated` : "") : "");
+  $("sess-again").hidden = !(n("missed") + n("partly"));
+  window.scrollTo(0, 0);
+}
+function setupSets() {
+  $("sess-exit").onclick = () => { exitSet(); showView("browse"); };
+  $("sess-home").onclick = () => { exitSet(); showView("browse"); };
+  $("sess-again").onclick = () => { const ids = Object.entries(sess.rated).filter(([, r]) => r !== "got").map(([id]) => QBYID.get(id)); startSet("Again: " + sess.name, ids); };
+}
+
+// ---------------- subtopic page: this subtopic's questions, Easy -> Hard (no Learn notes in the IGCSE app) ----------------
+let subCur = null; // { course, topic, sub, name, num }
+const COURSE_NAMES = { Core: "Core (0580)", Extended: "Extended (0580)", Additional: "Additional Maths (0606)" };
+function subQs() { const { course, topic, sub } = subCur; return questions.filter((q) => q.course === course && q.topic === topic && q.subtopic === sub); }
+const subOrder = (qs) => qs.slice().sort((a, b) => (a.difficulty || 3) - (b.difficulty || 3) || b.year - a.year);
+function openSub(topic, sub) {
+  const s = findSub(bScope, sub);
+  subCur = { course: bScope, topic, sub, name: s ? s.name : sub, num: s ? s.num || s.id : sub };
+  $("sub-title").textContent = `${subCur.num} ${subCur.name}`;
+  const qs = subQs(), r = tally(qs);
+  $("sub-meta").textContent = `${COURSE_NAMES[bScope]} · ${qs.length} past-paper question${qs.length === 1 ? "" : "s"}` + (SBMODE && r.tried ? ` · ${r.tried} tried, ${r.missed} missed` : "");
+  renderSubQs(); showView("sub");
+}
+function renderSubQs() {
+  const qs = subOrder(subQs());
+  $("sub-start-note").textContent = qs.length ? "Easy questions first, then harder ones." : "";
+  $("sub-start").disabled = !qs.length;
+  $("sub-qs").innerHTML = [1, 2, 3].map((t) => { const g = qs.filter((q) => tier(q.difficulty) === t); if (!g.length) return "";
+    return `<h3>${TIER_NAMES[t]} <small class="muted">${g.length}</small></h3><ul class="sub-list">${g.map((q) =>
+      `<li data-id="${q.id}"><span class="l">${rdot(q)}${label(q)}</span>` +
+      `<span class="r">${vHas(q) ? '<span class="vid-badge" title="Has a video">&#9654; video</span>' : ""}${q.marks}m</span><small>${esc(q.title || "")}</small></li>`).join("")}</ul>`; }).join("");
+}
+function setupSub() {
+  $("sub-back").onclick = () => showView("browse");
+  $("sub-start").onclick = () => startSet(`${subCur.num} ${subCur.name}`, subOrder(subQs()));
+  $("sub-filters").onclick = () => goPractice({ course: subCur.course, topic: subCur.topic, sub: subCur.sub });
+  $("sub-qs").addEventListener("click", (e) => { const li = e.target.closest("li[data-id]"); if (!li) return;
+    const qs = subOrder(subQs()); startSet(`${subCur.num} ${subCur.name}`, qs, qs.findIndex((q) => q.id === li.dataset.id)); });
+}
+
+// ---------------- Topics (start screen): course, Review today, weakest subtopic, subtopic rows with my record ----------------
 let bScope = "Extended";
 function renderBrowse() {
   document.querySelectorAll("#b-scope button").forEach((b) => b.classList.toggle("on", b.dataset.scope === bScope));
@@ -940,21 +1270,26 @@ function renderBrowse() {
   $("b-summary").textContent = sorted === pool.length ? `${pool.length} questions — tap a subtopic to practise it.`
     : `${sorted} of ${pool.length} questions are sorted into topics so far — tap a subtopic to practise it.`;
   const mb = $("b-marked"); mb.hidden = !markedN; mb.innerHTML = `&#9873; Review marked (${markedN})`;
+  const dueN = SBMODE ? pool.filter((q) => isDue(qstate[q.id])).length : 0;
+  $("b-due").hidden = !dueN; $("b-due").textContent = `Review today (${dueN})`;
+  const w = SBMODE ? weakest(pool) : null;
+  $("b-weak").hidden = !w; if (w) { $("b-weak").textContent = `Practise my weakest: ${w.s.num || w.s.id} ${w.s.name}`; $("b-weak").dataset.topic = w.t; $("b-weak").dataset.sub = w.s.id; }
   $("b-cards").innerHTML = topics[bScope].map((t) => {
     const tq = pool.filter((q) => q.topic === t.id);
     const rows = t.subtopics.map((s) => {
       const sq = tq.filter((q) => q.subtopic === s.id);
       const dist = [1, 2, 3].map((d) => sq.filter((q) => tier(q.difficulty) === d).length);
       const bar = sq.length ? dist.map((n, i) => n ? `<i class="d${i + 1}" style="width:${100 * n / sq.length}%" title="${TIER_NAMES[i + 1]}: ${n}"></i>` : "").join("") : "";
-      return `<div class="srow ${sq.length ? "" : "zero"}" data-topic="${t.id}" data-sub="${s.id}"><span>${s.num || s.id} ${esc(s.name)}${s.ext_only ? '<span class="xo">Extended only</span>' : ""}</span>` +
+      return `<div class="srow ${sq.length ? "" : "zero"}" data-topic="${t.id}" data-sub="${s.id}"><span>${s.num || s.id} ${esc(s.name)}${s.ext_only ? '<span class="xo">Extended only</span>' : ""}${progLine(sq)}</span>` +
         `<span class="n">${sq.length}</span><span class="dbar">${bar}</span></div>`;
     }).join("");
     return `<div class="card"><h3 data-topic="${t.id}">${t.id}. ${esc(t.name)}<small>${tq.length} questions</small></h3>${rows}</div>`;
   }).join("");
 }
-function goPractice({ course, topic, sub, marked }) {
+function goPractice({ course, topic, sub, marked, status }) {
+  if (sess) exitSet();
   resetFilterControls();
-  $("f-marked").checked = !!marked;
+  $("f-marked").checked = !!marked; $("f-status").value = status || "";
   $("f-course").value = course || ""; refreshTopicFilters();
   if (topic) { $("f-topic").value = `${group(course)}:${topic}`; refreshSubtopics(); }
   if (sub) $("f-subtopic").value = `${group(course)}:${sub}`;
@@ -964,10 +1299,13 @@ function setupBrowse() {
   $("b-scope").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { bScope = b.dataset.scope; try { localStorage.setItem("igcse.scope", bScope); } catch {} renderBrowse(); } });
   $("b-cards").addEventListener("click", (e) => {
     const row = e.target.closest(".srow"), head = e.target.closest("h3");
-    if (row && !row.classList.contains("zero")) goPractice({ course: bScope, topic: row.dataset.topic, sub: row.dataset.sub });
+    if (row && !row.classList.contains("zero")) openSub(row.dataset.topic, row.dataset.sub);
     else if (head) goPractice({ course: bScope, topic: head.dataset.topic });
   });
   $("b-marked").onclick = () => goPractice({ marked: true });
+  $("b-due").onclick = () => { const rk = (q) => ({ missed: 0, partly: 1 }[qstate[q.id].rating] ?? 2);
+    startSet("Review", shuffle(coursePool().filter((q) => isDue(qstate[q.id]))).sort((a, b) => rk(a) - rk(b))); };
+  $("b-weak").onclick = () => openSub($("b-weak").dataset.topic, $("b-weak").dataset.sub);
 }
 function setupPractice() {
   const fbOpen = () => setFiltersOpen(!$("filterbar").classList.contains("open"));
@@ -990,13 +1328,16 @@ function setupPractice() {
   $("prev").onclick = $("prev2").onclick = () => step(-1);
   $("next").onclick = $("next2").onclick = () => step(1);
   $("mark").onclick = $("mark2").onclick = toggleMark;
-  $("toggle-ms").onclick = () => showMs($("ms-img").hidden);
-  initVideoUI();
+  $("toggle-ms").onclick = () => showMs(!$("toggle-ms").classList.contains("on"));
+  initVideoUI(); initRateUI();
   document.addEventListener("keydown", (e) => {
     if ($("practice").hidden || typing(e) || !$("settings").hidden || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "ArrowRight") step(1);
     else if (e.key === "ArrowLeft") step(-1);
     else if (e.key === "m" || e.key === "M") toggleMark();
+    else if ((e.key === "s" || e.key === "S") && current) showMs(!$("toggle-ms").classList.contains("on"));
+    else if ((e.key === "v" || e.key === "V") && current && !$("toggle-vid").hidden) toggleVideo();
+    else if (/^[123]$/.test(e.key) && current && !$("rate").hidden) $("rate").querySelector(`button[data-r="${["got", "partly", "missed"][+e.key - 1]}"]`).click();
   });
 }
 
@@ -1017,17 +1358,20 @@ async function init() {
     return;
   }
   await connectCard();
-  vLoadIndex();
+  vLoadIndex(); await loadState();
   questions.forEach(applyOverride);
   const years = [...new Set(questions.map((q) => q.year))].sort().reverse().map((y) => [String(y), String(y)]);
   fillSelect($("f-year"), years); fillSelect($("r-year"), years);
   fillPapers($("r-paper"), "");
   refreshTopicFilters();
   document.querySelectorAll("nav button").forEach((b) => b.onclick = () => showView(b.dataset.view));
-  setupPractice(); setupReview(); setupBrowse(); setupSettings();
+  $("hdr-home").onclick = () => showView("browse");
+  QBYID = new Map(questions.map((q) => [q.id, q]));
+  setupPractice(); setupReview(); setupBrowse(); setupSettings(); setupTeacher(); setupSets(); setupSub();
   renderList(true);
   try { const s = localStorage.getItem("igcse.scope"); if (COURSES.includes(s)) bScope = s; } catch {}
   let v = "browse"; try { v = localStorage.getItem("igcse.view") || "browse"; } catch {}
+  if (v === "practice" && !applied && !sess) v = "browse"; // an empty Practice page is no place to start
   showView(v);
 }
 init();
